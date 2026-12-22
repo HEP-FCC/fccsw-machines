@@ -21,10 +21,23 @@ commands must be run as root.
 .PP
 It owns the things a regular user cannot do: force\-clearing another
 user's stale lock/meta files (never a lock still held by a live
-process \(em there is no force\-eviction of running jobs), and
-periodically enforcing GPU compute mode plus checking for
+process \(em there is no force\-eviction of running
 .B excubitor
-bypass usage.
+jobs), periodically enforcing GPU compute mode plus checking for
+.B excubitor
+bypass usage, and terminating the processes responsible for it.
+.PP
+A GPU process is
+.I untracked
+if it runs on a GPU
+.B excubitor
+considers free, or on a locked GPU while neither it nor any of its
+ancestors holds that GPU's lock (checked via the
+.B lock:
+lines in
+.IR /proc/<pid>/fdinfo ,
+not the user\-written meta file). Root\-owned untracked processes are
+only warned about, never killed.
 .SH COMMANDS
 .TP
 .B gc
@@ -60,16 +73,38 @@ only way to notice it didn't take, e.g. because it was blocked by a
 process already holding a context in some other mode.
 .RE
 .IP
-WARN lines are visible via
+Then terminate every untracked process: a newly seen one is sent
+SIGTERM; if the same process (same PID and start time) is still there
+at the next run, it is sent SIGKILL. Each time, the owner gets a message
+on the process's terminal, or on all their terminals if it has none.
+.IP
+WARN and KILL lines are visible via
 .BR "domestikos offenders" " or " "journalctl \-u domestikos.service" .
 Run periodically by
-.BR domestikos.timer ;
-safe to run by hand any time. Requires root.
+.BR domestikos.timer .
+Running it by hand also kills; use
+.B "domestikos kill \-n"
+to only see what would be hit. Requires root.
+.TP
+.RI "kill [" \-n "] [" \-y "] [" "\-w sec" "] [" gpu ...]
+Terminate untracked processes on the given GPU(s), or on all GPUs: list
+them, send SIGTERM, wait up to
+.I sec
+seconds (default 10), then send SIGKILL to whatever is still running.
+The owner is notified the same way as by
+.BR check .
+.B \-n
+only lists what would be killed;
+.B \-y
+skips the confirmation prompt (only asked when stdin is a terminal).
+Requires root.
 .TP
 .RI "offenders [" since ]
 Show
 .BR check 's
-bypass warnings from the systemd journal.
+bypass warnings, and the kills done by
+.BR check " and " kill ,
+from the systemd journal.
 .I since
 is any
 .BR journalctl (1)
@@ -108,9 +143,17 @@ Per\-GPU lock/metadata files; see
 .I /var/log/excubitor/usage.log
 Persistent USAGE records read by
 .BR "domestikos usage" .
+.TP
+.I /run/domestikos/<pid>
+Root\-only record of an untracked process that
+.B check
+has sent SIGTERM (start time, GPU, user, time), so the next run knows
+to send SIGKILL. Removed once the process is gone.
 .SH EXAMPLES
 .EX
 domestikos check
+domestikos kill \-n
+sudo domestikos kill \-w 30 2
 domestikos offenders "1 hour ago"
 domestikos usage "30 days ago"
 sudo domestikos gc

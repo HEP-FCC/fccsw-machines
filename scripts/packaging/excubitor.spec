@@ -31,11 +31,12 @@ COOPERATIVE only -- it stops nothing at the kernel/driver level and only
 works if everyone uses the excubitor wrapper instead of launching CUDA
 jobs directly. Pair with NVIDIA's EXCLUSIVE_PROCESS compute mode as a
 hard backstop, and the bundled domestikos.timer (installed and started
-by this package) as a periodic bypass check.
+by this package) as a periodic bypass check, which also terminates
+processes using a GPU without going through excubitor.
 
 Provides two commands:
  * excubitor (any user)  -- run, status, clean
- * domestikos (root)     -- gc, status, check, offenders, usage
+ * domestikos (root)     -- gc, status, check, kill, offenders, usage
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -99,6 +100,14 @@ fi
 %{_mandir}/man1/domestikos.1*
 
 %changelog
+* Mon Dec 21 2026 FCC SW Machines <fccsw-machines@cern.ch> - 0.4.0-1
+- domestikos check now terminates untracked GPU processes: SIGTERM on
+  first detection, SIGKILL on the next timer run, with a message to the
+  owner's terminal(s)
+- Add domestikos kill [-n] [-y] [-w <sec>] [<gpu>...] for doing the same
+  by hand
+- domestikos offenders also shows these kills
+
 * Fri Sep 18 2026 FCC SW Machines <fccsw-machines@cern.ch> - 0.3.0-1
 - domestikos usage now reads from a persistent /var/log/excubitor/usage.log
   instead of the journal, so records survive a reboot; requires root

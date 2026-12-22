@@ -27,9 +27,11 @@ NVIDIA's
 .B EXCLUSIVE_PROCESS
 compute mode enforced as a hard backstop, and
 .BR domestikos (1)'s
-periodic check running to catch and log anyone who bypasses
+periodic check running to catch, log and terminate any process that
+bypasses
 .B excubitor
-anyway \(em see
+anyway (SIGTERM first, SIGKILL on the next check, with a message to the
+owner's terminal) \(em see
 .BR domestikos (1)
 for the admin side of this.
 .SH COMMANDS
@@ -72,8 +74,10 @@ acquired, and command); stale (a lock left behind by a dead process,
 which this also clears as a side effect); or untracked (the driver
 shows an active process on a GPU
 .B excubitor
-considers free \(em i.e. someone bypassed it entirely). This is
-visibility only; nothing here stops or evicts an untracked process.
+considers free \(em i.e. someone bypassed it entirely). This command
+itself only shows them; untracked processes are terminated by
+.BR "domestikos check" ,
+which runs every few minutes.
 .TP
 .B clean
 Clear your own stale (dead\-process) lock/meta files, e.g. left behind

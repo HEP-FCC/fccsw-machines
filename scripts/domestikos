@@ -9,9 +9,11 @@
 #   - force-clearing another user's stale (dead-process) lock/meta files,
 #     which the sticky bit on LOCK_DIR otherwise blocks (never touches a
 #     lock still held by a live process -- no force-eviction of running
-#     jobs, only cleanup of already-dead ones), and
+#     excubitor jobs, only cleanup of already-dead ones),
 #   - enforcing GPU compute mode and checking for excubitor-bypass usage
-#     (see `check`), run periodically by domestikos.timer.
+#     (see `check`), run periodically by domestikos.timer, and
+#   - terminating processes that use a GPU without going through
+#     excubitor (automatically from `check`, or by hand via `kill`).
 #
 # LOCK_DIR provisioning is handled by `make install` (see
 # tmpfiles.d/excubitor.conf), not by this script.
@@ -28,14 +30,17 @@ is_help() { [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; }
 
 print_usage() {
     cat <<'EOF'
-usage: domestikos {gc|status|check|offenders|usage} ...
+usage: domestikos {gc|status|check|kill|offenders|usage} ...
        domestikos -v | --version
 
   domestikos gc                  # force-clear stale locks/meta, any user
   domestikos status               # same view as `excubitor status`
-  domestikos check                # enforce EXCLUSIVE_PROCESS + log bypass usage
-                                  # (used by domestikos.timer; safe to run by hand)
-  domestikos offenders [<since>]  # show `check`'s bypass warnings from the
+  domestikos check                # enforce EXCLUSIVE_PROCESS, log bypass usage,
+                                  # SIGTERM (then next run SIGKILL) bypassers
+                                  # (used by domestikos.timer)
+  domestikos kill [-n] [-y] [-w <sec>] [<gpu>...]
+                                  # terminate untracked GPU processes now
+  domestikos offenders [<since>]  # show bypass warnings and kills from the
                                   # journal (default: last 24h)
   domestikos usage [<since>]      # per-user job count + total GPU-time
                                   # (default: last 7 days)
@@ -55,6 +60,204 @@ require_root() {
         echo "ERROR: domestikos must be run as root" >&2
         exit 1
     fi
+}
+
+# ---- killing untracked GPU processes -------------------------------------
+
+# Root-only (0700) record of the processes `check` has already sent
+# SIGTERM, one file per pid holding "starttime|gpu|user|epoch", so the
+# next timer run knows to escalate to SIGKILL. The start time guards
+# against a reused pid. On a tmpfs (pids mean nothing across a reboot),
+# and root-only so a user can neither delete their record (to dodge
+# SIGKILL forever) nor plant one (to get another process SIGKILLed
+# without warning). Provisioned by tmpfiles.d, re-created here if gone.
+KILL_STATE_DIR="/run/domestikos"
+KILL_GRACE_DEFAULT=10
+
+# Process start time (field 22 of /proc/<pid>/stat, in clock ticks since
+# boot), empty if the process is gone. Field 2 (comm) may itself contain
+# spaces or parentheses, so split only after its closing ")".
+pid_starttime() {
+    local stat
+    stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+    stat="${stat##*) }"
+    local -a f
+    read -ra f <<< "$stat"
+    echo "${f[19]:-}"
+}
+
+ppid_of() {
+    awk '/^PPid:/ { print $2; exit }' "/proc/$1/status" 2>/dev/null || true
+}
+
+# Real (untruncated, unlike `ps -o user=`) owner of pid $1, empty if gone.
+proc_user() {
+    stat -c %U "/proc/$1" 2>/dev/null || true
+}
+
+# Whether pid $1 has an fd open on lock file $2 (canonical path) whose
+# open file description carries the FLOCK -- i.e. the one the excubitor
+# wrapper locked, or an inherited copy of it. A separate open() of the
+# same file (e.g. a bypasser trying to look legitimate) shows no "lock:"
+# line in fdinfo, so it doesn't count.
+holds_gpu_lock() {
+    local pid="$1" lf_real="$2" fdp
+    while IFS= read -r fdp; do
+        grep -qs '^lock:.*FLOCK' "/proc/${pid}/fdinfo/${fdp##*/}" && return 0
+    done < <(find "/proc/${pid}/fd" -maxdepth 1 -lname "$lf_real" 2>/dev/null)
+    return 1
+}
+
+# Whether pid $1 or one of its ancestors holds the lock on $2. Walking
+# ancestors covers job children that closed their inherited fds (Python
+# subprocess' default close_fds=True, so e.g. torchrun workers).
+in_lock_lineage() {
+    local pid="$1" lf_real="$2" hops=0
+    while [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 && "$hops" -lt 128 ]]; do
+        holds_gpu_lock "$pid" "$lf_real" && return 0
+        pid="$(ppid_of "$pid")"
+        hops=$((hops + 1))
+    done
+    return 1
+}
+
+declare -a SCAN_PIDS=()
+SCAN_FD=""
+
+# Collect into SCAN_PIDS the processes on GPU $1 that no excubitor job
+# accounts for. First try to take the GPU's flock ourselves: if that
+# works, excubitor considers the GPU free, so every compute process on it
+# is a bypass -- and holding the lock (in SCAN_FD, until scan_release)
+# stops a real `excubitor run` from claiming the GPU while the caller
+# acts on that verdict. If someone else holds the lock, a process is
+# accounted for only if it is in that lock's lineage (in_lock_lineage).
+# The meta file is deliberately not consulted: users write it
+# themselves, so it can't decide what gets killed. Root-owned processes
+# are reported but never targeted. MUST be called directly (not via
+# `$(...)`), same as acquire_n in excubitor, so the lock survives.
+scan_gpu() {
+    local gpu="$1"
+    SCAN_PIDS=()
+    SCAN_FD=""
+    local lf; lf="$(lock_file "$gpu")"
+    local lf_real; lf_real="$(readlink -f "$lf")"
+    local free=0
+    if open_lock_fd "$lf"; then
+        if flock -n -x "$fd"; then
+            free=1
+            SCAN_FD="$fd"
+        else
+            eval "exec ${fd}>&-"
+        fi
+    fi
+
+    local pids; pids="$(untracked_pids "$gpu")" || true
+    local -a pid_arr=()
+    IFS=',' read -ra pid_arr <<< "$pids"
+    local pid
+    for pid in "${pid_arr[@]}"; do
+        pid="${pid//[[:space:]]/}"
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        pid_alive "$pid" || continue
+        if [[ "$free" -eq 0 ]] && in_lock_lineage "$pid" "$lf_real"; then
+            continue
+        fi
+        if [[ "$(stat -c %u "/proc/${pid}" 2>/dev/null)" == "0" ]]; then
+            echo "WARN: GPU ${gpu} untracked process pid=${pid} is owned by root -- not killing it" >&2
+            continue
+        fi
+        SCAN_PIDS+=("$pid")
+    done
+}
+
+scan_release() {
+    if [[ -n "$SCAN_FD" ]]; then
+        flock -u "$SCAN_FD" 2>/dev/null || true
+        eval "exec ${SCAN_FD}>&-" 2>/dev/null || true
+        SCAN_FD=""
+    fi
+}
+
+# Log an enforcement action: stderr always (the journal, when run by
+# domestikos.service), plus syslog when run by hand -- JOURNAL_STREAM is
+# only set when stderr already goes to the journal, so this never logs
+# twice. Lines contain "untracked" so `domestikos offenders` finds them.
+enforce_log() {
+    echo "$1" >&2
+    if [[ -z "${JOURNAL_STREAM:-}" ]] && command -v logger >/dev/null 2>&1; then
+        logger -t domestikos -- "$1" 2>/dev/null || true
+    fi
+}
+
+# Best-effort message to the owner of pid $1 (user $2, GPU $3) explaining
+# what is happening ($4) and why. Goes to the process's own terminal if it
+# has one, otherwise to every terminal the user is logged in on. Only
+# writes to a tty actually owned by that user, each with a timeout so a
+# stuck terminal can't hang the timer. Call BEFORE signalling, while
+# /proc/<pid> still exists.
+notify_offender() {
+    local pid="$1" user="$2" gpu="$3" what="$4"
+    local comm; comm="$(cat "/proc/${pid}/comm" 2>/dev/null)" || comm="?"
+    local host; host="$(hostname -s 2>/dev/null)" || host="this node"
+    local msg
+    printf -v msg '\r\n*** excubitor/domestikos on %s ***\r\nYour process %s (%s) is using GPU %s without going through excubitor.\r\n%s\r\nPlease start GPU jobs with:  excubitor run -n <N> -- <command>   (see: man excubitor)\r\nQuestions: Mattermost "FCC SW Machines", https://mattermost.web.cern.ch/fccsw/channels/fccsw-machines\r\n\r\n' \
+        "$host" "$pid" "$comm" "$gpu" "$what"
+
+    local -a ttys=()
+    local t
+    t="$(ps -o tty= -p "$pid" 2>/dev/null | tr -d '[:space:]')" || true
+    if [[ -n "$t" && "$t" != "?" ]]; then
+        ttys=("/dev/${t}")
+    else
+        mapfile -t ttys < <(who 2>/dev/null | awk -v u="$user" '$1 == u { print "/dev/" $2 }' | sort -u)
+    fi
+    for t in "${ttys[@]}"; do
+        [[ -c "$t" ]] || continue
+        [[ "$(stat -c %U "$t" 2>/dev/null)" == "$user" ]] || continue
+        # shellcheck disable=SC2016  # expanded by the inner bash, on purpose
+        timeout 5 bash -c 'printf "%s" "$1" > "$2"' _ "$msg" "$t" 2>/dev/null || true
+    done
+}
+
+# Automatic enforcement, run by `check`: SIGTERM a newly seen untracked
+# process, SIGKILL it if it's still there (same pid AND start time) on
+# the next run. Records of processes no longer seen are pruned.
+enforce_untracked() {
+    install -d -m 700 "$KILL_STATE_DIR"
+    local -A seen=()
+    local gpu pid st user rec
+    for gpu in $(gpu_ids); do
+        scan_gpu "$gpu"
+        for pid in "${SCAN_PIDS[@]}"; do
+            # a process on several GPUs must only be handled once per run,
+            # or its fresh SIGTERM record would SIGKILL it straight away
+            [[ -n "${seen[$pid]:-}" ]] && continue
+            st="$(pid_starttime "$pid")"
+            [[ -n "$st" ]] || continue
+            seen["$pid"]=1
+            user="$(proc_user "$pid")"
+            rec="${KILL_STATE_DIR}/${pid}"
+            if [[ -f "$rec" && "$(cut -d'|' -f1 "$rec")" == "$st" ]]; then
+                notify_offender "$pid" "$user" "$gpu" \
+                    "It was sent SIGTERM at the previous check and is still running, so it is now being killed (SIGKILL)."
+                kill -KILL "$pid" 2>/dev/null || true
+                rm -f "$rec"
+                enforce_log "KILL: GPU ${gpu} untracked process pid=${pid} user=${user}: still running after SIGTERM, sent SIGKILL"
+            else
+                notify_offender "$pid" "$user" "$gpu" \
+                    "It has been sent SIGTERM. If it is still running at the next check (within ~5 minutes), it will be killed with SIGKILL."
+                kill -TERM "$pid" 2>/dev/null || true
+                printf '%s|%s|%s|%s\n' "$st" "$gpu" "$user" "$(date +%s)" > "$rec"
+                enforce_log "KILL: GPU ${gpu} untracked process pid=${pid} user=${user}: sent SIGTERM (SIGKILL at the next check if still running)"
+            fi
+        done
+        scan_release
+    done
+
+    for rec in "${KILL_STATE_DIR}"/*; do
+        [[ -e "$rec" ]] || continue
+        [[ -n "${seen[${rec##*/}]:-}" ]] || rm -f "$rec"
+    done
 }
 
 cmd_gc() {
@@ -106,8 +309,18 @@ locked that the driver shows in use by someone other than the lock
 holder, or a GPU whose actual compute mode isn't EXCLUSIVE_PROCESS (the
 assert above is silent, so this is the only way to notice it didn't
 take -- e.g. it was blocked by a process already holding a context in
-some other mode). Run periodically by domestikos.timer; safe to run by
-hand any time.
+some other mode).
+
+Then terminate every untracked process: one on a GPU excubitor
+considers free, or one on a locked GPU that neither holds that lock nor
+descends from a process that does. A newly seen one gets SIGTERM; if
+the same process is still there on the next run, it gets SIGKILL. The
+owner gets a message on their terminal(s) each time, and each action is
+logged (see `domestikos offenders`). Root-owned processes are only
+warned about, never killed.
+
+Run periodically by domestikos.timer. Running it by hand also kills;
+use `domestikos kill -n` to only see what would be hit.
 EOF
         exit 0
     fi
@@ -197,6 +410,154 @@ EOF
             fi
         fi
     done
+
+    enforce_untracked
+}
+
+cmd_kill() {
+    if is_help "${1:-}"; then
+        cat <<EOF
+usage: domestikos kill [-n] [-y] [-w <sec>] [<gpu>...]
+
+Terminate untracked processes (same rules as \`check\`) on the given
+GPU(s), or on all GPUs if none are given: list them, send SIGTERM, wait
+up to <sec> seconds (default ${KILL_GRACE_DEFAULT}), then SIGKILL whatever is
+still running. The owner gets a message on their terminal(s), and each
+action is logged (see \`domestikos offenders\`).
+
+  -n        dry run: only list what would be killed
+  -y        don't ask for confirmation (it is asked only when stdin is
+            a terminal)
+  -w <sec>  grace period between SIGTERM and SIGKILL
+
+Examples:
+  domestikos kill -n
+  domestikos kill 2
+  domestikos kill -y -w 30 0 1
+EOF
+        exit 0
+    fi
+
+    require_root
+    require_lock_dir
+    require_gpu_count
+
+    local dry=0 yes=0 grace="$KILL_GRACE_DEFAULT" opt
+    OPTIND=1
+    while getopts "nyw:" opt; do
+        case "$opt" in
+            n) dry=1 ;;
+            y) yes=1 ;;
+            w) grace="$OPTARG" ;;
+            *) echo "usage: domestikos kill [-n] [-y] [-w <sec>] [<gpu>...]" >&2; exit 1 ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    if ! [[ "$grace" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: -w must be a non-negative integer (got '${grace}')" >&2
+        exit 1
+    fi
+
+    local -a gpus=()
+    local gpu
+    if [[ "$#" -gt 0 ]]; then
+        for gpu in "$@"; do
+            if ! [[ "$gpu" =~ ^[0-9]+$ ]] || [[ "$gpu" -ge "$NUM_GPUS_TOTAL" ]]; then
+                echo "ERROR: no such GPU '${gpu}' -- this node has ${NUM_GPUS_TOTAL} (0..$((NUM_GPUS_TOTAL - 1)))" >&2
+                exit 1
+            fi
+            gpus+=("$gpu")
+        done
+    else
+        mapfile -t gpus < <(gpu_ids)
+    fi
+
+    # Pass 1: find and list targets, without holding any lock across the
+    # confirmation prompt (that would stall real `excubitor run`s).
+    local -A confirmed=()
+    local -a listed=()
+    local pid st
+    for gpu in "${gpus[@]}"; do
+        scan_gpu "$gpu"
+        scan_release
+        for pid in "${SCAN_PIDS[@]}"; do
+            st="$(pid_starttime "$pid")"
+            [[ -n "$st" && -z "${confirmed[$pid|$st]:-}" ]] || continue
+            confirmed["$pid|$st"]=1
+            listed+=("${gpu}|${pid}")
+        done
+    done
+
+    if [[ "${#listed[@]}" -eq 0 ]]; then
+        echo "[domestikos] no untracked GPU processes found"
+        return 0
+    fi
+
+    printf "%-6s %-8s %-12s %s\n" "GPU" "PID" "USER" "CMD"
+    local entry cmd
+    for entry in "${listed[@]}"; do
+        gpu="${entry%%|*}"; pid="${entry##*|}"
+        cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)" || cmd="?"
+        printf "%-6s %-8s %-12s %s\n" "$gpu" "$pid" "$(proc_user "$pid")" "${cmd:0:100}"
+    done
+
+    if [[ "$dry" -eq 1 ]]; then
+        echo "[domestikos] dry run -- nothing killed"
+        return 0
+    fi
+    if [[ "$yes" -eq 0 && -t 0 ]]; then
+        local ans
+        read -r -p "Send SIGTERM to these ${#listed[@]} process(es), and SIGKILL after ${grace}s? [y/N] " ans
+        if [[ "$ans" != [yY]* ]]; then
+            echo "[domestikos] aborted -- nothing killed"
+            return 1
+        fi
+    fi
+
+    # Pass 2: re-scan (things may have changed during the prompt) and act
+    # only on processes that are still untracked AND were listed above.
+    local -a termed=()
+    local -A handled=()
+    local user
+    for gpu in "${gpus[@]}"; do
+        scan_gpu "$gpu"
+        for pid in "${SCAN_PIDS[@]}"; do
+            st="$(pid_starttime "$pid")"
+            [[ -n "$st" && -n "${confirmed[$pid|$st]:-}" && -z "${handled[$pid]:-}" ]] || continue
+            handled["$pid"]=1
+            user="$(proc_user "$pid")"
+            notify_offender "$pid" "$user" "$gpu" \
+                "An administrator has sent it SIGTERM; it will be killed with SIGKILL in ${grace}s if it is still running."
+            kill -TERM "$pid" 2>/dev/null || true
+            enforce_log "KILL: GPU ${gpu} untracked process pid=${pid} user=${user}: sent SIGTERM (manual, SIGKILL in ${grace}s)"
+            termed+=("${gpu}|${pid}|${st}|${user}")
+        done
+        scan_release
+    done
+
+    local deadline=$(( $(date +%s) + grace )) alive
+    while true; do
+        alive=0
+        for entry in "${termed[@]}"; do
+            IFS='|' read -r gpu pid st user <<< "$entry"
+            [[ "$(pid_starttime "$pid")" == "$st" ]] && alive=$((alive + 1))
+        done
+        [[ "$alive" -eq 0 || "$(date +%s)" -ge "$deadline" ]] && break
+        sleep 1
+    done
+
+    local killed=0
+    for entry in "${termed[@]}"; do
+        IFS='|' read -r gpu pid st user <<< "$entry"
+        rm -f "${KILL_STATE_DIR}/${pid}"
+        [[ "$(pid_starttime "$pid")" == "$st" ]] || continue
+        notify_offender "$pid" "$user" "$gpu" \
+            "It did not exit within ${grace}s of SIGTERM, so it is now being killed (SIGKILL)."
+        kill -KILL "$pid" 2>/dev/null || true
+        enforce_log "KILL: GPU ${gpu} untracked process pid=${pid} user=${user}: still running after SIGTERM, sent SIGKILL (manual)"
+        killed=$((killed + 1))
+    done
+    echo "[domestikos] sent SIGTERM to ${#termed[@]} process(es), SIGKILL to ${killed}"
 }
 
 cmd_offenders() {
@@ -204,8 +565,9 @@ cmd_offenders() {
         cat <<'EOF'
 usage: domestikos offenders [<since>]
 
-Show domestikos check's bypass warnings from the systemd journal.
-<since> is any journalctl --since value (default: '24 hours ago').
+Show the bypass warnings and kills logged by `domestikos check` (the
+timer) and `domestikos kill` from the systemd journal. <since> is any
+journalctl --since value (default: '24 hours ago').
 
 Examples:
   domestikos offenders
@@ -216,7 +578,10 @@ EOF
 
     local since="${1:-24 hours ago}"
     # journalctl itself exits 1 when nothing matched -- not a real error.
-    journalctl -u domestikos.service --since "${since}" -g "untracked usage" --no-pager || true
+    # The timer's lines come from the unit; a by-hand `kill`/`check` logs
+    # under the syslog identifier instead (see enforce_log) -- match both.
+    journalctl --since "${since}" -g "untracked" --no-pager \
+        _SYSTEMD_UNIT=domestikos.service + SYSLOG_IDENTIFIER=domestikos || true
 }
 
 cmd_usage() {
@@ -280,6 +645,7 @@ case "${1:-}" in
     gc) shift; cmd_gc "$@" ;;
     status) shift; cmd_status "$@" ;;
     check) shift; cmd_check "$@" ;;
+    kill) shift; cmd_kill "$@" ;;
     offenders) shift; cmd_offenders "$@" ;;
     usage) shift; cmd_usage "$@" ;;
     *)

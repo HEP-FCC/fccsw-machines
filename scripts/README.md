@@ -8,14 +8,15 @@ A cooperative lock manager for a shared multi-GPU node, split into a user
 command and an admin command:
 
 - **`excubitor`** — run by anyone. `run`, `status`, `clean`.
-- **`domestikos`** — run by an admin (root). `gc`, `status`, `check`, `offenders`.
+- **`domestikos`** — run by an admin (root). `gc`, `status`, `check`, `kill`, `offenders`, `usage`.
 
-This is COOPERATIVE only: it stops nothing at the kernel/driver level. It
-only works if everyone uses `excubitor run` instead of launching CUDA jobs
-directly. `make install` also sets up `nvidia-smi -c EXCLUSIVE_PROCESS` as
-a hard backstop (see below) so a forgotten lock causes a crash instead of
-silent corruption, and runs `domestikos check` periodically to catch and
-log anyone who bypasses `excubitor` anyway.
+The locking itself is COOPERATIVE: it stops nothing at the kernel/driver
+level. It only works if everyone uses `excubitor run` instead of launching
+CUDA jobs directly. `make install` also sets up `nvidia-smi -c
+EXCLUSIVE_PROCESS` as a hard backstop (see below) so a forgotten lock
+causes a crash instead of silent corruption, and runs `domestikos check`
+periodically to catch, log and terminate any process that bypasses
+`excubitor` anyway.
 
 ### Installation (AlmaLinux 9 GPU nodes)
 
@@ -54,7 +55,7 @@ both files in one place and repairs it if it's ever removed by hand.
 `make install` also installs `systemd/domestikos.service` +
 `systemd/domestikos.timer` and starts the timer, which runs `domestikos
 check` once now, again ~1 minute after every boot, and every 5 minutes
-after that. Each run does three things:
+after that. Each run does four things:
 
 - best-effort (re-)assert `nvidia-smi -c EXCLUSIVE_PROCESS` (GPU compute
   mode, like the lock dir, resets on reboot and isn't backed by any file
@@ -70,7 +71,24 @@ after that. Each run does three things:
   `journalctl -u domestikos.service`) if found: for a GPU `excubitor`
   considers free, any driver-visible usage at all is a bypass; for a GPU
   it considers locked, usage by anyone other than the lock's owner is a
-  bypass sharing a GPU with a legitimate job.
+  bypass sharing a GPU with a legitimate job;
+- terminate every untracked process (see below): SIGTERM the first time
+  it is seen, SIGKILL if the same process is still there on the next run.
+
+A GPU process counts as untracked if it runs on a GPU `excubitor`
+considers free, or on a locked GPU while neither it nor any of its
+ancestors holds that GPU's lock. Lock holders are found via the `lock:`
+lines in `/proc/<pid>/fdinfo`, which only the `excubitor run` wrapper and
+the processes it started (and their children) have, rather than via the
+`.meta` file, which users write themselves. One consequence: a child of
+a legitimate job that fully detaches from it (e.g. via `setsid`) *and*
+closes its inherited fds is no longer covered by the lock. Root-owned
+processes are only warned about, never killed. Before each signal, the
+owner gets a message on the process's terminal (or, if it has none, on
+every terminal they are logged in on) explaining what happened and why.
+Which processes have already had SIGTERM is recorded in the root-only
+`/run/domestikos/` (one file per PID, with its start time so a reused PID
+doesn't get SIGKILL by mistake), provisioned by the same tmpfiles.d rule.
 
 The very first run happens synchronously during `make install`; if it
 fails (e.g. a GPU is already in use), `make install` warns rather than
@@ -173,8 +191,8 @@ able to misrepresent.
 `status` also cross-checks against `nvidia-smi --query-compute-apps` and
 flags a GPU as `UNTRACKED` (with the owning user and PID(s), via `ps`) if
 it's busy with a process that never went through `excubitor run` -- i.e.
-someone bypassed it entirely. This is visibility only; nothing here stops
-or evicts an untracked process.
+someone bypassed it entirely. `status` itself only shows them; such
+processes are terminated by `domestikos check` (see above).
 
 ```
 excubitor clean
@@ -205,16 +223,34 @@ clean up its own). This never touches a lock still held by a live process —
 there is no force-eviction of running jobs.
 
 `domestikos check` is what `domestikos.timer` runs periodically (see
-Installation above); it can also be run by hand any time to force an
-immediate re-check.
+Installation above); it can also be run by hand to force an immediate
+re-check, but note that this also kills.
+
+```
+sudo domestikos kill -n            # list untracked GPU processes, kill nothing
+sudo domestikos kill               # all GPUs: confirm, SIGTERM, wait 10s, SIGKILL
+sudo domestikos kill -y -w 30 0 2  # GPUs 0 and 2, no prompt, 30s grace
+```
+
+Terminates untracked processes straight away, instead of waiting for
+the timer's two-run escalation. Same rules and owner notification as
+`check`; asks for confirmation when run from a terminal unless `-y` is
+given.
+
+Updating to a version with this enforcement doesn't interrupt running
+`excubitor run` jobs (the installed scripts are replaced, not edited in
+place, and the lock file formats are unchanged), but the `domestikos
+check` that `make install`/the RPM run straight away will send SIGTERM
+to any bypassing process already running. Check with `domestikos status`
+beforehand.
 
 ```
 domestikos offenders               # bypass warnings from the last 24h
 domestikos offenders "1 hour ago"  # or any journalctl --since value
 ```
 
-Shows `check`'s `UNTRACKED`/bypass warnings pulled from the systemd
-journal, so you don't have to hand-roll the `journalctl -u
+Shows the bypass warnings and kills logged by `check` and `kill`, pulled
+from the systemd journal, so you don't have to hand-roll the `journalctl -u
 domestikos.service` query yourself. Doesn't require root (though
 `domestikos` as a whole is meant to be run as one).
 

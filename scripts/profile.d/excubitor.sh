@@ -10,6 +10,17 @@ cat <<'EOF'
 ================================================================
  Shared GPUs -- use excubitor, don't launch CUDA jobs directly.
    excubitor run -n <N> [-t <secs>] -- <command>   (or -g <id>[,<id>...])
+EOF
+
+# Red (bold) only on a real terminal, so nothing capturing the output
+# gets raw escape codes.
+if [ -t 1 ]; then
+    printf '\033[1;31m%s\033[0m\n' " GPU processes started outside excubitor are killed automatically."
+else
+    echo " GPU processes started outside excubitor are killed automatically."
+fi
+
+cat <<'EOF'
  man excubitor | Problems: Mattermost "FCC SW Machines"
 ================================================================
 EOF

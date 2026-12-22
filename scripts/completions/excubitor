@@ -41,7 +41,13 @@ _domestikos_gpu_commands() {
     _init_completion || return
 
     if [[ "$cword" -eq 1 ]]; then
-        COMPREPLY=($(compgen -W "gc status check offenders usage -h --help -v --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "gc status check kill offenders usage -h --help -v --version" -- "$cur"))
+        return
+    fi
+
+    if [[ "${words[1]}" == "kill" ]]; then
+        [[ "$prev" == "-w" ]] && return
+        COMPREPLY=($(compgen -W "-n -y -w -h --help" -- "$cur"))
         return
     fi
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=domestikos: enforce GPU EXCLUSIVE_PROCESS mode and check for excubitor-bypass usage
+Description=domestikos: enforce GPU EXCLUSIVE_PROCESS mode and terminate excubitor-bypass usage
 After=multi-user.target
 
 [Service]

@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodically run domestikos check (GPU compute mode + excubitor-bypass detection)
+Description=Periodically run domestikos check (GPU compute mode + excubitor-bypass detection and termination)
 
 [Timer]
 OnBootSec=1min
